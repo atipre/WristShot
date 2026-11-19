@@ -1,0 +1,40 @@
+# Build output
+.pio/
+/build/
+*.elf
+*.uf2
+*.o
+*.map
+
+# Local captures and validation files
+/captures/
+/test/
+/tests/
+/local/
+*.log
+
+# Editor and OS files; share only the extension recommendation
+/.vscode/*
+!/.vscode/extensions.json
+.idea/
+.DS_Store
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+/.agents/
+/.codex/
+/graphify-out/
+
+# Schematic editor locks and backups
+*.kicad_sch.lck
+*-backups/
+*~
