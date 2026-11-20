@@ -6,6 +6,10 @@
 #include "shot.h"
 #include "pico/stdlib.h"
 #include "pico/stdio_usb.h"
+#include "sd_spi.h"
+#include "audio.h"
+
+
 
 #define SAMPLE_PERIOD_US  5000u
 #define DISPLAY_PERIOD_MS  200u
@@ -66,6 +70,8 @@ static void print_shot_state(const shot_view_t *s) {
 int main(void) {
     stdio_init_all();
     board_init();
+    audio_init();
+    bool sd_ready = sd_spi_init();
     shot_init();
     display_start();
     bool imu_ready = restore_imu();
@@ -84,9 +90,21 @@ int main(void) {
             printf("\nWristShot: MPU-6050 I2C / ILI9341 SPI / 200 Hz motion capture.\n");
             printf("MPU-6050 status: %s.\n", imu_ready && failed_reads == 0 ? "OK" : "unavailable; automatic retry enabled");
             printf("Regular views: l live, r XYZ rotation. GP26 arms a shot; GP21 remains LCD reset.\n");
+            printf("SD card initialization: %s\n", sd_ready ? "OK" : "FAILED");
+            printf("Press 'b' to test the speaker.\n");
         }
 
         const int command = getchar_timeout_us(0);
+
+
+        if (connected && (command == 'b' || command == 'B')) {
+            if (!shot_active()) {
+                audio_test_start(to_ms_since_boot(get_absolute_time()));
+                printf("PWM speaker test started.\n");
+            }
+        }
+
+
         if (connected && (command == 'l' || command == 'L' || command == 'r' || command == 'R')) {
             if (shot_active()) {
                 printf("Capture active. GP26 cancels; views are available after the attempt.\n");
@@ -105,6 +123,7 @@ int main(void) {
         else if (failed_reads < IMU_FAILED_READS) ++failed_reads;
         const uint16_t flex_raw = board_read_flex();
         const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+        audio_update(now_ms);
         shot_update(now_ms, flex_raw, valid ? &motion : NULL, valid, board_shot_button_pressed());
         display_submit_motion(now_ms, valid ? &motion : NULL, valid);
         const shot_view_t *s = shot_view();
