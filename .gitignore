@@ -11,6 +11,7 @@
 /test/
 /tests/
 /local/
+/*.heic
 *.log
 
 # Editor and OS files; share only the extension recommendation

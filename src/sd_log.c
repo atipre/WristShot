@@ -1,275 +1,146 @@
 #include "sd_log.h"
-#include "pico/stdlib.h"
-#include <stdint.h>
+#include "sd_spi.h"
+#include "ff.h"
 #include <stdio.h>
 #include <string.h>
 
-// Software SPI deliberately preserves the breadboard's nonstandard pinout.
-#define CS 25u
-#define MOSI 27u
-#define MISO 24u
-#define SCK 30u
-#define BLOCK 512u
-#define FAT_EOC 0x0FFFFFFFu
-static uint8_t buf[BLOCK];
-static uint32_t part_lba, fat_lba, data_lba, root_cluster, cluster_count;
-static uint32_t sectors_per_fat, sectors_per_cluster, num_fats;
-static uint32_t dir_sector, dir_offset, file_cluster, file_size;
+static const char *slots[2] = {"0:/WRIST/HIST0.BIN", "0:/WRIST/HIST1.BIN"};
+static FATFS filesystem;
+static FIL file;
+static history_t history, candidate;
+static uint8_t encoded[HISTORY_BYTES];
+static sd_log_view_t view;
 static bool ready;
-static const char *error_msg = "not initialized";
+static int active_slot;
 
-const char *sd_log_error(void) { return error_msg; }
-static uint16_t rd16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1]<<8); }
-static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24); }
-static void wr16(uint8_t *p,uint16_t v) { p[0]=v; p[1]=v>>8; }
-static void wr32(uint8_t *p,uint32_t v) { p[0]=v; p[1]=v>>8; p[2]=v>>16; p[3]=v>>24; }
-
-static uint8_t xfer(uint8_t b) {
-    uint8_t r=0;
-    for(int i=7;i>=0;i--) {
-        gpio_put(SCK,0);
-        gpio_put(MOSI,(b>>i)&1);
-        sleep_us(1);
-        gpio_put(SCK,1);
-        sleep_us(1);
-        r=(uint8_t)((r<<1)|gpio_get(MISO));
+const sd_log_view_t *sd_log_view(void) { return &view; }
+const char *sd_log_state_text(sd_log_state_t state) {
+    switch (state) {
+        case SD_LOG_STARTING: return "SD STARTING";
+        case SD_LOG_READY: return "SD READY";
+        case SD_LOG_SAVING: return "SD SAVING";
+        case SD_LOG_SAVED: return "SD SAVED";
+        case SD_LOG_UNAVAILABLE: return "SD UNAVAILABLE";
+        default: return "SD SAVE FAILED";
     }
-    gpio_put(SCK,0);
-    return r;
 }
-static void deselect(void) { gpio_put(CS,1); xfer(0xFF); }
-static void select_card(void) { gpio_put(CS,0); xfer(0xFF); }
-// Caller must deselect after reading response and any trailing bytes.
-static uint8_t cmd(uint8_t n,uint32_t arg,uint8_t crc) {
-    deselect(); select_card();
-    xfer(0x40u|n);
-    xfer(arg>>24); xfer(arg>>16); xfer(arg>>8); xfer(arg);
-    xfer(crc);
-    for(int i=0;i<12;i++) { uint8_t r=xfer(0xFF); if(!(r&0x80))return r; }
-    return 0xFF;
-}
-static bool read_sector(uint32_t lba) {
-    if(cmd(17,lba,0x01)!=0) { deselect(); return false; }
-    uint8_t token=0xFF;
-    for(int i=0;i<20000;i++) { token=xfer(0xFF); if(token!=0xFF)break; }
-    if(token!=0xFE) { deselect(); return false; }
-    for(unsigned i=0;i<BLOCK;i++)buf[i]=xfer(0xFF);
-    xfer(0xFF);xfer(0xFF); // discard CRC
-    deselect(); return true;
-}
-static bool write_sector(uint32_t lba) {
-    if(cmd(24,lba,0x01)!=0) { deselect(); return false; }
-    xfer(0xFF); xfer(0xFE);
-    for(unsigned i=0;i<BLOCK;i++)xfer(buf[i]);
-    xfer(0xFF);xfer(0xFF); // dummy CRC, SPI CRC off
-    uint8_t response=xfer(0xFF);
-    if((response&0x1F)!=0x05) { deselect(); return false; }
-    bool finished=false;
-    for(int i=0;i<200000;i++) { if(xfer(0xFF)==0xFF) { finished=true; break; } }
-    deselect();return finished;
-}
-static uint32_t cluster_lba(uint32_t cl) {return data_lba+(cl-2u)*sectors_per_cluster;}
-static bool fat_get(uint32_t cl,uint32_t *value) {
-    if(!read_sector(fat_lba+(cl*4u)/BLOCK))return false;
-    *value=rd32(&buf[(cl*4u)%BLOCK])&0x0FFFFFFFu;
-    return true;
-}
-static bool fat_set(uint32_t cl,uint32_t value) {
-    uint32_t sector=(cl*4u)/BLOCK;
-    uint32_t offset=(cl*4u)%BLOCK;
-    for(uint32_t copy=0;copy<num_fats;copy++) {
-        uint32_t lba=fat_lba+copy*sectors_per_fat+sector;
-        if(!read_sector(lba))return false;
-        uint32_t old=rd32(&buf[offset]);
-        wr32(&buf[offset],(old&0xF0000000u)|(value&0x0FFFFFFFu));
-        if(!write_sector(lba))return false;
+static const char *fs_error(FRESULT r) {
+    switch (r) {
+        case FR_DISK_ERR: return sd_spi_error();
+        case FR_NOT_READY: return "card unavailable";
+        case FR_NO_FILESYSTEM: return "requires FAT12/16/32";
+        case FR_WRITE_PROTECTED: return "card is write protected";
+        case FR_DENIED: return "card full or file access denied";
+        case FR_INT_ERR: return "filesystem inconsistency";
+        default: return "filesystem operation failed";
     }
-    return true;
 }
-static uint32_t allocate_cluster(void) {
-    // Linear scan is adequate for modest session logs, but not optimized.
-    for(uint32_t cl=2;cl<cluster_count+2u;cl++) {
-        uint32_t val;
-        if(!fat_get(cl,&val))return 0;
-        if(val==0) {
-            if(!fat_set(cl,FAT_EOC))return 0;
-            // Clear all sectors before making the cluster visible to a file.
-            memset(buf,0,BLOCK);
-            for(uint32_t s=0;s<sectors_per_cluster;s++)
-                if(!write_sector(cluster_lba(cl)+s))return 0;
-            return cl;
-        }
-    }
-    return 0;
+static bool fail(sd_log_state_t state, const char *message) {
+    ready = false; view.state = state;
+    snprintf(view.detail, sizeof(view.detail), "%s", message);
+    return false;
 }
-static bool locate_directory_entry(void) {
-    uint32_t cl=root_cluster;
-    uint32_t empty_lba=0,empty_off=0;
-    const uint8_t name[11]={'S','H','O','T','S',' ',' ',' ','C','S','V'};
-    for(uint32_t steps=0;steps<cluster_count;steps++) {
-        for(uint32_t s=0;s<sectors_per_cluster;s++) {
-            uint32_t lba=cluster_lba(cl)+s;
-            if(!read_sector(lba))return false;
-            for(uint32_t off=0;off<BLOCK;off+=32) {
-                uint8_t *e=&buf[off];
-                if(!memcmp(e,name,11) && !(e[11]&0x08)) {
-                    dir_sector=lba;dir_offset=off;
-                    file_cluster=((uint32_t)rd16(e+20)<<16)|rd16(e+26);
-                    file_size=rd32(e+28);return true;
-                }
-                if((e[0]==0 || e[0]==0xE5) && !empty_lba) {
-                    empty_lba=lba;empty_off=off;
-                }
-                if(e[0]==0)break;
-            }
-        }
-        uint32_t next;
-        if(!fat_get(cl,&next))return false;
-        if(next>=0x0FFFFFF8u)break;
-        if(next<2 || next>=cluster_count+2u)return false;
-        cl=next;
+// Missing file=0, valid=1, invalid snapshot=2, filesystem/I/O failure=-1.
+static int load_slot(unsigned slot) {
+    FRESULT r = f_open(&file, slots[slot], FA_READ);
+    if (r == FR_NO_FILE || r == FR_NO_PATH) return 0;
+    if (r != FR_OK) { fail(SD_LOG_ERROR, fs_error(r)); return -1; }
+    UINT got = 0;
+    bool size_ok = f_size(&file) == HISTORY_BYTES;
+    if (size_ok) r = f_read(&file, encoded, sizeof(encoded), &got);
+    FRESULT closed = f_close(&file);
+    if (r != FR_OK || closed != FR_OK) {
+        fail(SD_LOG_ERROR, fs_error(r != FR_OK ? r : closed)); return -1;
     }
-    if(!empty_lba) {error_msg="root directory full";return false;}
-    dir_sector=empty_lba;dir_offset=empty_off;
-    file_cluster=0;file_size=0;
-    if(!read_sector(dir_sector))return false;
-    uint8_t *e=&buf[dir_offset];
-    memset(e,0,32);memcpy(e,name,11);e[11]=0x20;
-    return write_sector(dir_sector);
+    if (!size_ok || got != sizeof(encoded) || !history_decode(&candidate, encoded, sizeof(encoded))) return 2;
+    if (active_slot < 0 || (int32_t)(candidate.revision-history.revision) > 0) {
+        history = candidate; active_slot = (int)slot;
+    }
+    return 1;
 }
-static bool update_entry(void) {
-    if(!read_sector(dir_sector))return false;
-    uint8_t *e=&buf[dir_offset];
-    wr16(e+20,(uint16_t)(file_cluster>>16));
-    wr16(e+26,(uint16_t)file_cluster);
-    wr32(e+28,file_size);
-    return write_sector(dir_sector);
+static bool write_all(const void *data, UINT size) {
+    UINT written;
+    return f_write(&file, data, size, &written) == FR_OK && written == size;
 }
-static bool append_bytes(const uint8_t *data,uint32_t count) {
-    // No concurrent access; called only between captures on core 0.
-    while(count) {
-        uint32_t cluster_bytes=sectors_per_cluster*BLOCK;
-        uint32_t cluster_index=file_size/cluster_bytes;
-        uint32_t in_cluster=file_size%cluster_bytes;
-        uint32_t cl=file_cluster;
-        if(!cl) {
-            cl=allocate_cluster();if(!cl)return false;
-            file_cluster=cl;
-            if(!update_entry())return false;
-        }
-        for(uint32_t i=0;i<cluster_index;i++) {
-            uint32_t next;
-            if(!fat_get(cl,&next))return false;
-            if(next>=0x0FFFFFF8u) {
-                next=allocate_cluster();if(!next)return false;
-                if(!fat_set(cl,next))return false;
-            }
-            if(next<2 || next>=cluster_count+2u)return false;
-            cl=next;
-        }
-        uint32_t lba=cluster_lba(cl)+in_cluster/BLOCK;
-        uint32_t offset=in_cluster%BLOCK;
-        uint32_t n=BLOCK-offset;
-        if(n>count)n=count;
-        if(!read_sector(lba))return false;
-        memcpy(buf+offset,data,n);
-        if(!write_sector(lba))return false;
-        data+=n;count-=n;file_size+=n;
-        if(!update_entry())return false;
+static bool export_csv(void) {
+    FRESULT r = f_open(&file, "0:/WRIST/SHOTS.CSV", FA_WRITE | FA_CREATE_ALWAYS);
+    if (r != FR_OK) return false;
+    static const char header[] = "session,shot,session_ms,duration_ms,peak_at_ms,peak_speed_dps,peak_accel_g,peak_x_dps,peak_y_dps,peak_z_dps,samples,missing,gaps,max_gap_ms,flex_min,flex_max,range_limit\r\n";
+    bool ok = write_all(header, sizeof(header)-1);
+    char line[256];
+    for (unsigned i = 0; ok && i < history.count; ++i) {
+        const history_record_t *v = &history.records[i];
+        int n = snprintf(line, sizeof(line), "%lu,%lu,%lu,%lu,%lu,%.3f,%.4f,%.3f,%.3f,%.3f,%lu,%lu,%lu,%lu,%u,%u,%u\r\n",
+            (unsigned long)v->session, (unsigned long)v->shot, (unsigned long)v->session_ms,
+            (unsigned long)v->duration_ms, (unsigned long)v->time_to_peak_ms,
+            (double)v->peak_speed_dps, (double)v->peak_accel_g,
+            (double)v->peak_axis_dps[0], (double)v->peak_axis_dps[1], (double)v->peak_axis_dps[2],
+            (unsigned long)v->samples, (unsigned long)v->missing,
+            (unsigned long)v->gaps, (unsigned long)v->max_gap_ms,
+            (unsigned)v->flex_min, (unsigned)v->flex_max, v->near_range_limit ? 1u : 0u);
+        ok = n > 0 && (size_t)n < sizeof(line) && write_all(line, (UINT)n);
     }
-    return true;
-}
-static bool card_init(void) {
-    gpio_init(CS);gpio_set_dir(CS,GPIO_OUT);gpio_put(CS,1);
-    gpio_init(MOSI);gpio_set_dir(MOSI,GPIO_OUT);gpio_put(MOSI,1);
-    gpio_init(SCK);gpio_set_dir(SCK,GPIO_OUT);gpio_put(SCK,0);
-    gpio_init(MISO);gpio_set_dir(MISO,GPIO_IN);gpio_pull_up(MISO);
-    for(int i=0;i<12;i++)xfer(0xFF);
-    bool idle=false;
-    for(int i=0;i<100;i++) {
-        if(cmd(0,0,0x95)==1)idle=true;
-        deselect();if(idle)break;sleep_ms(10);
-    }
-    if(!idle)return false;
-    if(cmd(8,0x1AA,0x87)!=1) {deselect();return false;}
-    uint8_t r7[4];for(int i=0;i<4;i++)r7[i]=xfer(0xFF);
-    deselect();if(r7[2]!=1 || r7[3]!=0xAA)return false;
-    bool initialized=false;
-    for(int i=0;i<1000;i++) {
-        uint8_t r=cmd(55,0,0x01);deselect();if(r>1)break;
-        r=cmd(41,0x40000000,0x01);deselect();
-        if(r==0) {initialized=true;break;}
-        sleep_ms(1);
-    }
-    if(!initialized)return false;
-    if(cmd(58,0,0x01)!=0) {deselect();return false;}
-    uint8_t ocr[4];for(int i=0;i<4;i++)ocr[i]=xfer(0xFF);
-    deselect();return (ocr[0]&0xC0u)==0xC0u; // SDHC/SDXC block addressing
+    // Closing flushes file data and metadata through FatFs CTRL_SYNC.
+    FRESULT closed = f_close(&file);
+    return ok && closed == FR_OK;
 }
 
 bool sd_log_init(void) {
-    ready=false;error_msg="SD SPI initialization failed";
-    if(!card_init())return false;
-    error_msg="SD boot sector read failed";
-    if(!read_sector(0))return false;
-    if(buf[510]!=0x55 || buf[511]!=0xAA) {error_msg="missing boot signature";return false;}
-    // Accept a FAT32 superfloppy or MBR with a first FAT32 partition.
-    part_lba=0;
-    if(!(buf[0]==0xEB || buf[0]==0xE9)) {
-        uint8_t type=buf[450];
-        if(type!=0x0B && type!=0x0C) {error_msg="requires MBR FAT32 partition";return false;}
-        part_lba=rd32(buf+454);
-        if(!part_lba) {error_msg="invalid partition";return false;}
-        if(!read_sector(part_lba))return false;
+    ready = false; active_slot = -1;
+    memset(&view, 0, sizeof(view)); memset(&history, 0, sizeof(history));
+    view.state = SD_LOG_STARTING; view.session = 1;
+    f_mount(NULL, "0:", 0);
+    FRESULT r = f_mount(&filesystem, "0:", 1);
+    view.capacity_bytes = sd_spi_capacity_bytes();
+    snprintf(view.card_type, sizeof(view.card_type), "%s", sd_spi_type());
+    if (r != FR_OK) return fail(SD_LOG_UNAVAILABLE, fs_error(r));
+    view.fat_bits = filesystem.fs_type == FS_FAT12 ? 12 : (filesystem.fs_type == FS_FAT16 ? 16 : 32);
+    int first = load_slot(0);
+    if (first < 0) return false;
+    int second = load_slot(1);
+    if (second < 0) return false;
+    if (active_slot < 0 && (first || second))
+        return fail(SD_LOG_ERROR, "history damaged; files left unchanged");
+    view.recovered = first == 2 || second == 2;
+    history_stats(&history, &view.stats);
+    if (history.count) {
+        uint32_t previous = history.records[history.count-1].session;
+        if (previous == UINT32_MAX) return fail(SD_LOG_ERROR, "session ID limit reached");
+        view.session = previous + 1;
     }
-    if(buf[510]!=0x55 || buf[511]!=0xAA || rd16(buf+11)!=512 ||
-       rd16(buf+17)!=0 || rd16(buf+22)!=0 || buf[16]==0) {
-        error_msg="requires FAT32 with 512-byte sectors";return false;
-    }
-    sectors_per_cluster=buf[13];
-    uint32_t reserved=rd16(buf+14);
-    num_fats=buf[16];
-    sectors_per_fat=rd32(buf+36);
-    root_cluster=rd32(buf+44);
-    uint32_t total=rd16(buf+19)?rd16(buf+19):rd32(buf+32);
-    if(!sectors_per_cluster || (sectors_per_cluster&(sectors_per_cluster-1)) ||
-       sectors_per_cluster>128 || !reserved || !sectors_per_fat ||
-       num_fats>2 || root_cluster<2 || total<=reserved+num_fats*sectors_per_fat) {
-        error_msg="invalid FAT32 parameters";return false;
-    }
-    fat_lba=part_lba+reserved;
-    data_lba=fat_lba+num_fats*sectors_per_fat;
-    cluster_count=(total-reserved-num_fats*sectors_per_fat)/sectors_per_cluster;
-    if(cluster_count<65525 || root_cluster>=cluster_count+2u) {
-        error_msg="not a supported FAT32 volume";return false;
-    }
-    error_msg="SHOTS.CSV directory lookup failed";
-    if(!locate_directory_entry())return false;
-    if(file_size && (file_cluster<2 || file_cluster>=cluster_count+2u)) {
-        error_msg="invalid SHOTS.CSV cluster";return false;
-    }
-    ready=true;error_msg="OK";
-    if(file_size==0) {
-        static const char header[]="shot,duration_ms,peak_speed_dps,peak_accel_g,peak_x_dps,peak_y_dps,peak_z_dps,samples,missing,flex_min,flex_max\r\n";
-        if(!append_bytes((const uint8_t*)header,sizeof(header)-1)) {
-            ready=false;error_msg="CSV header write failed";return false;
-        }
-    }
+    r = f_mkdir("0:/WRIST");
+    if (r != FR_OK && r != FR_EXIST) return fail(SD_LOG_UNAVAILABLE, fs_error(r));
+    ready = true; view.state = SD_LOG_READY;
+    view.csv_ok = export_csv();
+    snprintf(view.detail, sizeof(view.detail), "%s", !view.csv_ok ? "history loaded; CSV export failed" :
+             (view.recovered ? "recovered previous valid snapshot" : "latest 20 shot summaries"));
     return true;
 }
 
-bool sd_log_append(const shot_view_t *s) {
-    if(!ready || !s || s->phase!=SHOT_COMPLETE) return false;
-    char line[192];
-    int n=snprintf(line,sizeof(line),"%lu,%lu,%.2f,%.3f,%.2f,%.2f,%.2f,%lu,%lu,%u,%u\r\n",
-        (unsigned long)s->completed_count,(unsigned long)s->result.duration_ms,
-        (double)s->result.peak_speed_dps,(double)s->result.peak_accel_g,
-        (double)s->result.peak_axis_dps[0],(double)s->result.peak_axis_dps[1],
-        (double)s->result.peak_axis_dps[2],(unsigned long)s->result.sample_count,
-        (unsigned long)s->result.missing_samples,s->result.flex_min,s->result.flex_max);
-    if(n<=0 || n>=(int)sizeof(line)) {error_msg="CSV line too long";return false;}
-    if(!append_bytes((const uint8_t*)line,(uint32_t)n)) {
-        ready=false;error_msg="SD write failed; logging disabled";return false;
+bool sd_log_append(const shot_view_t *shot, uint32_t now) {
+    if (!history_add(&history, shot, view.session, now)) return false;
+    history_stats(&history, &view.stats);
+    if (!ready) {
+        if (view.unsaved < HISTORY_LIMIT) ++view.unsaved;
+        return false;
     }
+    view.state = SD_LOG_SAVING;
+    if (!history_encode(&history, encoded, sizeof(encoded)))
+        return fail(SD_LOG_ERROR, "invalid history; not written");
+    int next_slot = active_slot == 0 ? 1 : 0;
+    FRESULT r = f_open(&file, slots[next_slot], FA_WRITE | FA_CREATE_ALWAYS);
+    bool ok = false;
+    if (r == FR_OK) {
+        ok = write_all(encoded, sizeof(encoded));
+        FRESULT closed = f_close(&file);
+        ok = ok && closed == FR_OK;
+    }
+    if (!ok) {
+        if (view.unsaved < HISTORY_LIMIT) ++view.unsaved;
+        return fail(SD_LOG_ERROR, r == FR_OK ? "history write failed; RAM only" : fs_error(r));
+    }
+    active_slot = next_slot; view.state = SD_LOG_SAVED; view.unsaved = 0;
+    view.csv_ok = export_csv();
+    snprintf(view.detail, sizeof(view.detail), "%s", view.csv_ok ? "saved latest 20 shot summaries" : "history saved; CSV export failed");
     return true;
 }

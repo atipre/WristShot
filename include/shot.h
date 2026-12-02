@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include "mpu6050.h"
 
-// Initial settings from the user's recorded bend-sensor trace.
+// Initial flex-sensor calibration thresholds, in raw ADC counts.
 #define SHOT_START_ADC        1000u
 #define SHOT_RETURN_ADC       1180u
 #define SHOT_CONFIRM_MS         50u

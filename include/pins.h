@@ -17,6 +17,11 @@
 #define PIN_TFT_RST      21u
 #define PIN_TFT_LED      22u
 #define PIN_SHOT_BUTTON  26u
+#define PIN_SD_MISO      24u
+#define PIN_SD_CS        25u
+#define PIN_SD_MOSI      27u
+// Moved off GP26 to preserve the Proton's shot button.
+#define PIN_SD_SCK       30u
 #define PIN_SPEAKER_PWM  31u
 
 // Flex/bend sensor divider, replacing the FSR in the original schematic.

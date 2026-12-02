@@ -8,7 +8,7 @@
 #include "pico/multicore.h"
 #include "pico/stdlib.h"
 
-typedef enum { PAGE_LIVE, PAGE_ROTATION, PAGE_SHOT } page_t;
+typedef enum { PAGE_LIVE, PAGE_ROTATION, PAGE_SHOT, PAGE_HISTORY } page_t;
 typedef struct {
     uint32_t reads, errors, page_version;
     mpu6050_sample_t motion;
@@ -16,6 +16,7 @@ typedef struct {
     page_t page;
     rotation_tracker_t rotation;
     shot_view_t shot;
+    sd_log_view_t storage;
 } display_state_t;
 
 static critical_section_t state_lock;
@@ -28,7 +29,7 @@ static void text(int x, int y, const char *s, uint16_t color, tft_font_t font) {
 static void live_layout(bool polar) {
     tft_fill_rect(0, 0, TFT_WIDTH, TFT_HEIGHT, TFT_BLACK);
     text(8, 4, "WRISTSHOT", TFT_CYAN, TFT_FONT_TITLE);
-    text(8, 38, polar ? "L LIVE R ZERO GP26 SHOT A:DEG S:D/S" : "MPU-6050 / I2C0 / LIVE",
+    text(8, 38, polar ? "L LIVE R ZERO H STATS GP26 SHOT A:DEG S:D/S" : "MPU-6050 / I2C0 / LIVE",
          TFT_WHITE, TFT_FONT_SMALL);
     tft_draw_line(8, 54, 311, 54, TFT_BLUE);
     text(8, 62, "ACCELERATION G", TFT_CYAN, TFT_FONT_SMALL);
@@ -36,7 +37,7 @@ static void live_layout(bool polar) {
     if (!polar) {
         text(8, 154, "AZ HISTORY -2 TO +2 G", TFT_WHITE, TFT_FONT_SMALL);
         tft_draw_line(8, 196, 311, 196, TFT_BLUE);
-        text(8, 226, "L LIVE / R ROTATION / GP26 SHOT", TFT_WHITE, TFT_FONT_SMALL);
+        text(8, 226, "L LIVE R ROTATION H STATS GP26 SHOT", TFT_WHITE, TFT_FONT_SMALL);
     }
 }
 
@@ -165,11 +166,14 @@ static void result_graph(const shot_result_t *r) {
     text(230, 226, "GP26 NEXT", TFT_CYAN, TFT_FONT_SMALL);
 }
 
-static void result_page(const shot_view_t *s) {
+static void result_page(const shot_view_t *s, const sd_log_view_t *storage) {
     char line[52];
     const shot_result_t *r = &s->result;
     snprintf(line, sizeof(line), "SHOT %lu COMPLETE", (unsigned long)s->completed_count);
     text(8, 38, line, TFT_GREEN, TFT_FONT_NORMAL);
+    const char *saved = storage->state == SD_LOG_SAVING ? "SAVING" :
+        (storage->state == SD_LOG_SAVED ? (storage->csv_ok ? "SD SAVED" : "CSV ERR") : "RAM ONLY");
+    text(254, 40, saved, storage->state == SD_LOG_SAVED && storage->csv_ok ? TFT_GREEN : TFT_ORANGE, TFT_FONT_SMALL);
     snprintf(line, sizeof(line), "TIME %.3f S PEAK %.1f D/S",
              (double)r->duration_ms / 1000.0, (double)r->peak_speed_dps);
     text(8, 62, line, TFT_WHITE, TFT_FONT_NORMAL);
@@ -179,12 +183,13 @@ static void result_page(const shot_view_t *s) {
     snprintf(line, sizeof(line), "PEAK |A| %.2f G  PEAK AT %lu MS",
              (double)r->peak_accel_g, (unsigned long)r->time_to_peak_ms);
     text(8, 96, line, TFT_WHITE, TFT_FONT_SMALL);
-    if (s->completed_count > 1) {
-        snprintf(line, sizeof(line), "SESSION %lu AVG %.3f S VAR %.1f%%",
-                 (unsigned long)s->completed_count, (double)s->mean_duration_ms / 1000.0,
-                 (double)s->duration_variation_percent);
+    if (storage->stats.count > 1) {
+        snprintf(line, sizeof(line), "LAST %u AVG %.3f S VAR %.1f%%",
+                 storage->stats.count, (double)storage->stats.mean_duration_ms / 1000.0,
+                 (double)storage->stats.duration_variation_percent);
     } else {
-        snprintf(line, sizeof(line), "SESSION 1 AVG %.3f S VAR --", (double)s->mean_duration_ms / 1000.0);
+        snprintf(line, sizeof(line), "LAST %u AVG %.3f S VAR --", storage->stats.count,
+                 (double)storage->stats.mean_duration_ms / 1000.0);
     }
     text(8, 110, line, TFT_WHITE, TFT_FONT_SMALL);
     text(8, 124, r->near_range_limit ? "RANGE LIMIT - REVIEW MOTION" :
@@ -198,11 +203,11 @@ static void result_page(const shot_view_t *s) {
     result_graph(r);
 }
 
-static void shot_layout(const shot_view_t *s) {
+static void shot_layout(const shot_view_t *s, const sd_log_view_t *storage) {
     tft_fill_rect(0, 0, TFT_WIDTH, TFT_HEIGHT, TFT_BLACK);
     text(8, 4, "WRISTSHOT", TFT_CYAN, TFT_FONT_TITLE);
     tft_draw_line(8, 58, 311, 58, TFT_BLUE);
-    if (s->phase == SHOT_COMPLETE) { result_page(s); return; }
+    if (s->phase == SHOT_COMPLETE) { result_page(s, storage); return; }
     if (s->phase == SHOT_ERROR) {
         text(8, 38, "CAPTURE STOPPED", TFT_RED, TFT_FONT_NORMAL);
         text(8, 70, shot_error_text(s->error), TFT_ORANGE, TFT_FONT_NORMAL);
@@ -214,6 +219,40 @@ static void shot_layout(const shot_view_t *s) {
          s->phase == SHOT_RECORDING ? TFT_ORANGE : TFT_GREEN, TFT_FONT_NORMAL);
     text(8, 64, "BEND <1000 / RETURN >1180", TFT_WHITE, TFT_FONT_SMALL);
     text(8, 226, "GP26 CANCEL", TFT_WHITE, TFT_FONT_SMALL);
+}
+
+static void history_layout(const sd_log_view_t *s) {
+    char line[64];
+    const history_stats_t *v = &s->stats;
+    tft_fill_rect(0, 0, TFT_WIDTH, TFT_HEIGHT, TFT_BLACK);
+    text(8, 4, "WRISTSHOT", TFT_CYAN, TFT_FONT_TITLE);
+    snprintf(line, sizeof(line), "LATEST %u / %u SHOTS", v->count, HISTORY_LIMIT);
+    text(8, 38, line, TFT_WHITE, TFT_FONT_NORMAL);
+    tft_draw_line(8, 58, 311, 58, TFT_BLUE);
+    snprintf(line, sizeof(line), "AVG TIME %.3f S", (double)v->mean_duration_ms/1000.0);
+    text(8, 66, v->count ? line : "NO COMPLETED SHOTS YET", TFT_WHITE, TFT_FONT_NORMAL);
+    snprintf(line, sizeof(line), "AVG PEAK SPEED %.1f D/S", (double)v->mean_peak_speed_dps);
+    text(8, 88, line, TFT_WHITE, TFT_FONT_SMALL);
+    snprintf(line, sizeof(line), "AVG PEAK ACCEL %.3f G", (double)v->mean_peak_accel_g);
+    text(8, 106, line, TFT_WHITE, TFT_FONT_SMALL);
+    snprintf(line, sizeof(line), "AVG MAX XYZ %.1f / %.1f / %.1f D/S",
+             (double)v->mean_peak_axis_dps[0], (double)v->mean_peak_axis_dps[1],
+             (double)v->mean_peak_axis_dps[2]);
+    text(8, 124, line, TFT_WHITE, TFT_FONT_SMALL);
+    snprintf(line, sizeof(line), "DURATION VAR %.1f%%", (double)v->duration_variation_percent);
+    text(8, 142, v->count > 1 ? line : "DURATION VAR --", TFT_WHITE, TFT_FONT_SMALL);
+    text(8, 164, sd_log_state_text(s->state),
+         s->state == SD_LOG_READY || s->state == SD_LOG_SAVED ? TFT_GREEN : TFT_ORANGE, TFT_FONT_NORMAL);
+    if (s->capacity_bytes && s->fat_bits) {
+        snprintf(line, sizeof(line), "%s %llu KiB FAT%u / UNSAVED %lu", s->card_type,
+                 (unsigned long long)(s->capacity_bytes/1024), s->fat_bits, (unsigned long)s->unsaved);
+    } else {
+        snprintf(line, sizeof(line), "CARD/FORMAT UNAVAILABLE / UNSAVED %lu", (unsigned long)s->unsaved);
+    }
+    text(8, 186, line, TFT_WHITE, TFT_FONT_SMALL);
+    snprintf(line, sizeof(line), "%.50s", s->detail);
+    text(8, 204, line, TFT_CYAN, TFT_FONT_SMALL);
+    text(8, 226, "L LIVE R ROTATION GP26 SHOT", TFT_WHITE, TFT_FONT_SMALL);
 }
 
 static void update_shot(const display_state_t *s) {
@@ -260,9 +299,11 @@ static void display_task(void) {
         if (snapshot.page_version != version) {
             version = snapshot.page_version;
             chart_x = 8;
-            if (snapshot.page == PAGE_SHOT) shot_layout(&snapshot.shot);
+            if (snapshot.page == PAGE_SHOT) shot_layout(&snapshot.shot, &snapshot.storage);
+            else if (snapshot.page == PAGE_HISTORY) history_layout(&snapshot.storage);
             else live_layout(snapshot.page == PAGE_ROTATION);
         }
+        if (snapshot.page == PAGE_HISTORY) { sleep_ms(200); continue; }
         if (snapshot.page == PAGE_SHOT) {
             update_shot(&snapshot);
             sleep_ms(200);
@@ -315,6 +356,21 @@ void display_show_rotation(void) {
     rotation_reset(&state.rotation);
     state.page = PAGE_ROTATION;
     state.page_version++;
+    critical_section_exit(&state_lock);
+}
+
+void display_show_history(void) {
+    critical_section_enter_blocking(&state_lock);
+    state.page = PAGE_HISTORY;
+    state.page_version++;
+    critical_section_exit(&state_lock);
+}
+
+void display_publish_storage(const sd_log_view_t *storage) {
+    critical_section_enter_blocking(&state_lock);
+    state.storage = *storage;
+    if (state.page == PAGE_HISTORY || (state.page == PAGE_SHOT && state.shot.phase == SHOT_COMPLETE))
+        state.page_version++;
     critical_section_exit(&state_lock);
 }
 
